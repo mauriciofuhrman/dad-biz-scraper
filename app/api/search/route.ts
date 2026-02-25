@@ -1,15 +1,14 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest } from "next/server";
 import { z } from "zod";
-import { searchPlaces, PlaceResult } from "@/lib/googlePlaces";
-import { scanWebsite, createLimiter, ScanResult } from "@/lib/websiteScan";
+import { searchPlacesWide } from "@/lib/googlePlaces";
+import { scanWebsite, createLimiter } from "@/lib/websiteScan";
 
 export const runtime = "nodejs";
 
 const RequestSchema = z.object({
   query: z.string().min(1, "Category/query is required"),
   location: z.string().min(1, "Location is required"),
-  maxResults: z.number().int().min(1).max(50).default(30),
-  includeWebsiteScan: z.boolean().default(true),
+  maxResults: z.number().int().min(1).max(1000).default(30),
 });
 
 export interface SearchResult {
@@ -18,113 +17,181 @@ export interface SearchResult {
   phone: string;
   website: string;
   googleMapsUrl: string;
-  rating: number | null;
-  ratingCount: number | null;
   scannedEmails: string[];
   scannedPhones: string[];
   contactPageUrl: string;
 }
 
-export interface SearchResponse {
-  meta: {
-    query: string;
-    location: string;
-    totalResults: number;
-    scannedWebsites: number;
-  };
-  results: SearchResult[];
+// SSE event types
+export type SSEEvent =
+  | { type: "progress"; message: string }
+  | { type: "places"; results: SearchResult[] }
+  | { type: "scan"; index: number; scan: { emails: string[]; phones: string[]; contactPageUrl: string } }
+  | { type: "done"; meta: { query: string; location: string; totalResults: number; scannedWebsites: number } }
+  | { type: "error"; message: string };
+
+function sseFormat(event: SSEEvent): string {
+  return `data: ${JSON.stringify(event)}\n\n`;
 }
 
 export async function POST(req: NextRequest) {
-  try {
-    const body = await req.json();
-    const parsed = RequestSchema.safeParse(body);
+  const body = await req.json();
+  const parsed = RequestSchema.safeParse(body);
 
-    if (!parsed.success) {
-      return NextResponse.json(
-        { error: parsed.error.issues.map((i) => i.message).join(", ") },
-        { status: 400 }
-      );
-    }
-
-    const { query, location, maxResults, includeWebsiteScan } = parsed.data;
-
-    // Step 1: Search Google Places
-    let places: PlaceResult[];
-    try {
-      places = await searchPlaces(query, location, maxResults);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Google Places API error";
-      return NextResponse.json({ error: message }, { status: 502 });
-    }
-
-    if (places.length === 0) {
-      return NextResponse.json(
-        {
-          meta: { query, location, totalResults: 0, scannedWebsites: 0 },
-          results: [],
-        } satisfies SearchResponse,
-        { status: 200 }
-      );
-    }
-
-    // Step 2: Optionally scan websites for contact info
-    const scanResults = new Map<string, ScanResult>();
-    let scannedCount = 0;
-
-    if (includeWebsiteScan) {
-      const concurrency = parseInt(
-        process.env.APP_WEBSITE_CONCURRENCY ?? "5",
-        10
-      );
-      const limit = createLimiter(concurrency);
-
-      const scanPromises = places
-        .filter((p) => p.website)
-        .map((p) =>
-          limit(async () => {
-            const result = await scanWebsite(p.website);
-            scanResults.set(p.id, result);
-          })
-        );
-
-      await Promise.all(scanPromises);
-      scannedCount = scanResults.size;
-    }
-
-    // Step 3: Combine results
-    const results: SearchResult[] = places.map((p) => {
-      const scan = scanResults.get(p.id);
-      return {
-        name: p.name,
-        address: p.address,
-        phone: p.phone,
-        website: p.website,
-        googleMapsUrl: p.googleMapsUrl,
-        rating: p.rating,
-        ratingCount: p.ratingCount,
-        scannedEmails: scan?.emails ?? [],
-        scannedPhones: scan?.phones ?? [],
-        contactPageUrl: scan?.contactPageUrl ?? "",
-      };
-    });
-
-    const response: SearchResponse = {
-      meta: {
-        query,
-        location,
-        totalResults: results.length,
-        scannedWebsites: scannedCount,
-      },
-      results,
-    };
-
-    return NextResponse.json(response);
-  } catch (err) {
-    console.error("Search API error:", err);
-    return NextResponse.json(
-      { error: "Internal server error" },
-      { status: 500 }
+  if (!parsed.success) {
+    return new Response(
+      JSON.stringify({ error: parsed.error.issues.map((i) => i.message).join(", ") }),
+      { status: 400, headers: { "Content-Type": "application/json" } }
     );
   }
+
+  const { query, location, maxResults } = parsed.data;
+
+  const stream = new ReadableStream({
+    async start(controller) {
+      const send = (event: SSEEvent) => {
+        try {
+          controller.enqueue(new TextEncoder().encode(sseFormat(event)));
+        } catch {
+          // Stream may be closed
+        }
+      };
+
+      try {
+        // Scan limiter — shared across the whole request so scans start
+        // immediately as places arrive (parallel with ongoing Google search)
+        const concurrency = parseInt(process.env.APP_WEBSITE_CONCURRENCY ?? "15", 10);
+        const scanLimit = createLimiter(concurrency);
+        const scanPromises: Promise<void>[] = [];
+        let globalIndex = 0; // tracks the index each place will have in the final list
+        let scannedCount = 0;
+        let totalWithWebsite = 0;
+
+        const places = await searchPlacesWide(query, location, maxResults, {
+          onProgress: (message) => send({ type: "progress", message }),
+          onPlaces: (newPlaces) => {
+            // Convert to SearchResult and stream immediately
+            const searchResults: SearchResult[] = newPlaces.map((p) => ({
+              name: p.name,
+              address: p.address,
+              phone: p.phone,
+              website: p.website,
+              googleMapsUrl: p.googleMapsUrl,
+              scannedEmails: [],
+              scannedPhones: [],
+              contactPageUrl: "",
+            }));
+            send({ type: "places", results: searchResults });
+
+            // Immediately kick off website scans for these places (runs in parallel)
+            const batchStartIndex = globalIndex;
+            newPlaces.forEach((p, i) => {
+              const placeIndex = batchStartIndex + i;
+              if (p.website) {
+                totalWithWebsite++;
+                scanPromises.push(
+                  scanLimit(async () => {
+                    const result = await scanWebsite(p.website);
+                    scannedCount++;
+                    send({
+                      type: "scan",
+                      index: placeIndex,
+                      scan: {
+                        emails: result.emails,
+                        phones: result.phones,
+                        contactPageUrl: result.contactPageUrl,
+                      },
+                    });
+                    if (scannedCount % 15 === 0) {
+                      send({ type: "progress", message: `Scanned ${scannedCount} websites...` });
+                    }
+                  })
+                );
+              }
+            });
+            globalIndex += newPlaces.length;
+          },
+        });
+
+        // If no places were streamed via callback (small search path), send them now
+        if (globalIndex === 0 && places.length > 0) {
+          const searchResults: SearchResult[] = places.map((p) => ({
+            name: p.name,
+            address: p.address,
+            phone: p.phone,
+            website: p.website,
+            googleMapsUrl: p.googleMapsUrl,
+            scannedEmails: [],
+            scannedPhones: [],
+            contactPageUrl: "",
+          }));
+          send({ type: "places", results: searchResults });
+
+          // Start scans for these too
+          places.forEach((p, i) => {
+            if (p.website) {
+              totalWithWebsite++;
+              scanPromises.push(
+                scanLimit(async () => {
+                  const result = await scanWebsite(p.website);
+                  scannedCount++;
+                  send({
+                    type: "scan",
+                    index: i,
+                    scan: {
+                      emails: result.emails,
+                      phones: result.phones,
+                      contactPageUrl: result.contactPageUrl,
+                    },
+                  });
+                })
+              );
+            }
+          });
+          globalIndex = places.length;
+        }
+
+        const totalResults = globalIndex;
+
+        if (totalResults === 0) {
+          send({ type: "done", meta: { query, location, totalResults: 0, scannedWebsites: 0 } });
+          controller.close();
+          return;
+        }
+
+        // Wait for all in-flight website scans to finish
+        if (scanPromises.length > 0) {
+          send({ type: "progress", message: `Finishing website scans (${scannedCount}/${totalWithWebsite})...` });
+          await Promise.all(scanPromises);
+        }
+
+        send({
+          type: "done",
+          meta: {
+            query,
+            location,
+            totalResults,
+            scannedWebsites: scannedCount,
+          },
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Internal server error";
+        send({ type: "error", message });
+      } finally {
+        try {
+          controller.close();
+        } catch {
+          // Already closed
+        }
+      }
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+    },
+  });
 }
